@@ -3,9 +3,10 @@
 This module provides search and content processing utilities for the research agent,
 including web search capabilities and content summarization tools.
 """
+import base64
 import os
+import uuid
 from datetime import datetime
-import uuid, base64
 
 import httpx
 from langchain.chat_models import init_chat_model
@@ -125,12 +126,12 @@ def process_search_results(results: dict) -> list[dict]:
                     filename="URL_error.md",
                     summary=result.get('content', 'Error reading URL; try another search.')
                 )
-        except (httpx.TimeoutException, httpx.RequestError) as e:
+        except (httpx.TimeoutException, httpx.RequestError):
             # Handle timeout or connection errors gracefully
             raw_content = result.get('raw_content', '')
             summary_obj = Summary(
                 filename="connection_error.md",
-                summary=result.get('content', f'Could not fetch URL (timeout/connection error). Try another search.')
+                summary=result.get('content', 'Could not fetch URL (timeout/connection error). Try another search.')
             )
 
         # uniquify file names

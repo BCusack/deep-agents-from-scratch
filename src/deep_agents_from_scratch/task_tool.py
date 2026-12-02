@@ -6,14 +6,13 @@ context windows containing only their specific task description.
 """
 
 from typing import Annotated, NotRequired
-from typing_extensions import TypedDict
 
+from langchain.agents import create_agent  # updated 1.0
 from langchain_core.messages import ToolMessage
 from langchain_core.tools import BaseTool, InjectedToolCallId, tool
 from langgraph.prebuilt import InjectedState  # updated 1.0
-from langchain.agents import create_agent  # updated 1.0
-
 from langgraph.types import Command
+from typing_extensions import TypedDict
 
 from deep_agents_from_scratch.prompts import TASK_DESCRIPTION_PREFIX
 from deep_agents_from_scratch.state import DeepAgentState
