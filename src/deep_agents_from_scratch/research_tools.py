@@ -9,6 +9,7 @@ import uuid
 from datetime import datetime
 
 import httpx
+import yaml
 from langchain.chat_models import init_chat_model
 from langchain_core.messages import HumanMessage, ToolMessage
 from langchain_core.tools import InjectedToolArg, InjectedToolCallId, tool
@@ -23,8 +24,11 @@ from deep_agents_from_scratch.prompts import SUMMARIZE_WEB_SEARCH
 from deep_agents_from_scratch.state import DeepAgentState
 
 # Summarization model 
-summarization_model = init_chat_model(model="openai:gpt-4o-mini")
+summarization_model = init_chat_model(model="anthropic:claude-sonnet-4-6")
 tavily_client = TavilyClient()
+
+# Prepend YAML frontmatter to saved search results so ls() can summarize them
+WRITE_FRONTMATTER = True
 
 class Summary(BaseModel):
     """Schema for webpage content summarization."""
@@ -194,7 +198,23 @@ def tavily_search(
         filename = result['filename']
 
         # Create file content with full details
-        file_content = f"""# Search Result: {result['title']}
+        # YAML frontmatter lets ls() summarize the file without a full read
+        header = ""
+        if WRITE_FRONTMATTER:
+            frontmatter = yaml.safe_dump(
+                {
+                    "title": result["title"],
+                    "url": result["url"],
+                    "query": query,
+                    "date": get_today_str(),
+                    "summary": result["summary"],
+                },
+                sort_keys=False,
+                allow_unicode=True,
+                width=float("inf"),
+            )
+            header = f"---\n{frontmatter}---\n\n"
+        file_content = header + f"""# Search Result: {result['title']}
 
 **URL:** {result['url']}
 **Query:** {query}
