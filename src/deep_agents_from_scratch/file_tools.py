@@ -4,8 +4,9 @@ This module provides tools for managing a virtual filesystem stored in agent sta
 enabling context offloading and information persistence across agent interactions.
 """
 
-from typing import Annotated
+from typing import Annotated, Any
 
+import yaml
 from langchain_core.messages import ToolMessage
 from langchain_core.tools import InjectedToolCallId, tool
 from langgraph.prebuilt import InjectedState
@@ -18,11 +19,56 @@ from deep_agents_from_scratch.prompts import (
 )
 from deep_agents_from_scratch.state import DeepAgentState
 
+LS_SUMMARY_MAX_CHARS = 200
+
+
+def split_frontmatter(content: str) -> tuple[dict[str, Any] | None, str, str]:
+    """Split a YAML frontmatter block off the top of a file.
+
+    Frontmatter is a block delimited by '---' lines at the very start of the file.
+
+    Args:
+        content: Full file content
+
+    Returns:
+        (parsed header or None, raw header text, body). If the file has no
+        frontmatter, or the block is not a valid YAML mapping, the header is None
+        and the body is the full content.
+    """
+    lines = content.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return None, "", content
+    for i in range(1, len(lines)):
+        if lines[i].strip() == "---":
+            raw = "\n".join(lines[1:i])
+            try:
+                parsed = yaml.safe_load(raw)
+            except yaml.YAMLError:
+                return None, "", content
+            if not isinstance(parsed, dict):
+                return None, "", content
+            return parsed, raw, "\n".join(lines[i + 1 :])
+    return None, "", content
+
+
+def _ls_entry(path: str, content: str) -> str:
+    """Format one ls() line: the path plus a one-line digest of its frontmatter."""
+    header, _, _ = split_frontmatter(content)
+    if not header:
+        return path
+    parts = []
+    for key, value in header.items():
+        text = " ".join(str(value).split())
+        if len(text) > LS_SUMMARY_MAX_CHARS:
+            text = text[:LS_SUMMARY_MAX_CHARS] + "..."
+        parts.append(f"{key}: {text}")
+    return f"{path} | " + " | ".join(parts)
+
 
 @tool(description=LS_DESCRIPTION)
 def ls(state: Annotated[DeepAgentState, InjectedState]) -> list[str]:
-    """List all files in the virtual filesystem."""
-    return list(state.get("files", {}).keys())
+    """List all files in the virtual filesystem, with frontmatter summaries."""
+    return [_ls_entry(path, content) for path, content in state.get("files", {}).items()]
 
 
 @tool(description=READ_FILE_DESCRIPTION, parse_docstring=True)
@@ -31,6 +77,7 @@ def read_file(
     state: Annotated[DeepAgentState, InjectedState],
     offset: int = 0,
     limit: int = 2000,
+    header_only: bool = False,
 ) -> str:
     """Read file content from virtual filesystem with optional offset and limit.
 
@@ -39,6 +86,7 @@ def read_file(
         state: Agent state containing virtual filesystem (injected in tool node)
         offset: Line number to start reading from (default: 0)
         limit: Maximum number of lines to read (default: 2000)
+        header_only: Return only the file's YAML frontmatter (default: False)
 
     Returns:
         Formatted file content with line numbers, or error message if file not found
@@ -50,6 +98,12 @@ def read_file(
     content = files[file_path]
     if not content:
         return "System reminder: File exists but has empty contents"
+
+    if header_only:
+        header, raw, _ = split_frontmatter(content)
+        if header is None:
+            return f"System reminder: '{file_path}' has no YAML frontmatter; read it without header_only"
+        return raw
 
     lines = content.splitlines()
     start_idx = offset
