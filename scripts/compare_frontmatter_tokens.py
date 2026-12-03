@@ -21,13 +21,13 @@ Usage:
 """
 
 import argparse
+import asyncio
 import statistics
 import sys
 import time
 import uuid
-import warnings
 from collections import defaultdict
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated
 
@@ -192,16 +192,37 @@ def _bucket(run) -> str:
     return "subagent"
 
 
-def _trace_stats(client: Client, trace_id) -> dict:
+def _experiment_start(experiment: str) -> datetime:
+    """Earliest start time to search from, taken from the experiment ID.
+
+    runs.query() only searches the last 24 hours unless min_start_time is set, so
+    re-analyzing an older experiment needs an explicit lower bound. Experiment IDs
+    look like fm-YYYYMMDD-HHMM-xxxxxx (local time); fall back to 30 days ago.
+    """
+    try:
+        local = datetime.strptime(experiment[3:16], "%Y%m%d-%H%M").astimezone()
+        return local.astimezone(UTC) - timedelta(hours=1)
+    except ValueError:
+        return datetime.now(UTC) - timedelta(days=30)
+
+
+async def _trace_stats(client: Client, project_id: str, trace_id, since: datetime) -> dict:
     stats = defaultdict(int)
-    for run in client.list_runs(project_name=PROJECT, trace_id=trace_id):
-        if run.run_type == "llm":
+    async for run in client.runs.query(
+        project_ids=[project_id],
+        trace_id=str(trace_id),
+        min_start_time=since,
+        selects=["NAME", "RUN_TYPE", "EXTRA", "INPUTS", "PROMPT_TOKENS", "COMPLETION_TOKENS", "TOTAL_COST"],
+        page_size=1000,
+    ):
+        run_type = (run.run_type or "").lower()
+        if run_type == "llm":
             b = _bucket(run)
             stats[f"{b}_in"] += run.prompt_tokens or 0
             stats[f"{b}_out"] += run.completion_tokens or 0
             stats[f"{b}_calls"] += 1
             stats["cost_millicents"] += round(float(run.total_cost or 0) * 100_000)
-        elif run.run_type == "tool":
+        elif run_type == "tool":
             stats[f"tool_{run.name}"] += 1
             if run.name == "read_file" and (run.inputs or {}).get("header_only"):
                 stats["tool_read_file_header_only"] += 1
@@ -209,24 +230,39 @@ def _trace_stats(client: Client, trace_id) -> dict:
     return stats
 
 
-def analyze(experiment: str, expected_runs: int | None = None) -> None:
+async def _query_roots(client: Client, project_id: str, flt: str, since: datetime) -> list:
+    return [
+        run
+        async for run in client.runs.query(
+            project_ids=[project_id],
+            is_root=True,
+            filter=flt,
+            min_start_time=since,
+            selects=["ID", "TRACE_ID", "STATUS", "END_TIME", "METADATA"],
+        )
+    ]
+
+
+async def analyze(experiment: str, expected_runs: int | None = None) -> None:
     """Pull the experiment's traces from LangSmith and print a comparison."""
     client = Client()
+    project_id = str((await client.aread_project(project_name=PROJECT)).id)
+    since = _experiment_start(experiment)
     flt = f'and(eq(metadata_key, "experiment"), eq(metadata_value, "{experiment}"))'
     for _ in range(12):  # LangSmith ingestion is asynchronous
-        roots = list(client.list_runs(project_name=PROJECT, is_root=True, filter=flt))
+        roots = await _query_roots(client, project_id, flt, since)
         done = [r for r in roots if r.end_time is not None]
         if expected_runs is None or len(done) >= expected_runs:
             break
-        time.sleep(10)
+        await asyncio.sleep(10)
     if not roots:
         sys.exit(f"No runs found in LangSmith for experiment {experiment}")
 
     per_variant: dict[str, list[dict]] = defaultdict(list)
     for root in roots:
-        variant = (root.extra or {}).get("metadata", {}).get("variant", "?")
-        stats = _trace_stats(client, root.trace_id)
-        stats["status_error"] = int(root.status != "success")
+        variant = (root.metadata or {}).get("variant", "?")
+        stats = await _trace_stats(client, project_id, root.trace_id, since)
+        stats["status_error"] = int((root.status or "").lower() != "success")
         per_variant[variant].append(stats)
 
     rows = [
@@ -265,7 +301,6 @@ def analyze(experiment: str, expected_runs: int | None = None) -> None:
 
 def main() -> None:
     """Parse arguments, then run and analyze, or analyze only."""
-    warnings.filterwarnings("ignore", message=".*list_runs.*")
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--reps", type=int, default=3, help="runs per variant (default 3)")
     parser.add_argument("--question", default=DEFAULT_QUESTION)
@@ -273,12 +308,12 @@ def main() -> None:
     args = parser.parse_args()
 
     if args.analyze:
-        analyze(args.analyze)
+        asyncio.run(analyze(args.analyze))
         return
     experiment = f"fm-{datetime.now():%Y%m%d-%H%M}-{uuid.uuid4().hex[:6]}"
     print(f"Experiment {experiment}: {args.reps} rep(s) x {len(VARIANTS)} variants")
     run_experiment(experiment, args.reps, args.question)
-    analyze(experiment, expected_runs=args.reps * len(VARIANTS))
+    asyncio.run(analyze(experiment, expected_runs=args.reps * len(VARIANTS)))
 
 
 if __name__ == "__main__":
